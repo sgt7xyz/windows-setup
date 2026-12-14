@@ -6,8 +6,14 @@
 # don't want uninstalled. Each package is checked against what's currently
 # installed before running, and skipped if not present.
 #
+# Scope headers choose how a package is uninstalled, matching winget_install.txt:
+#   [admin]  Uninstalled in the elevated (Administrator) session.
+#   [user]   Uninstalled without elevation, for the signed-in user.
+#
 # NOTE: Microsoft.VisualStudioCode is intentionally not listed here (see
 # winget_install.txt) - it's kept installed by default.
+
+[admin]
 
 # --- Browsers ---
 Ablaze.Floorp
@@ -16,24 +22,31 @@ Ablaze.Floorp
 calibre.calibre
 VideoLAN.VLC
 
+# --- Version control ---
+Git.Git
+
+# --- Editors / IDEs ---
+Neovim.Neovim
+
+# --- Virtualization ---
+Oracle.VirtualBox
+
+[user]
+
+# --- Chat ---
+Discord.Discord
+OpenWhisperSystems.Signal
+
 # --- CLI utilities ---
+astral-sh.uv
 charmbracelet.glow
 cURL.cURL
 GNU.Wget2
 jqlang.jq
 MikeFarah.yq
 
-# --- Version control ---
-Git.Git
-
 # --- Tool version management ---
 jdx.mise
 
-# --- Editors / IDEs ---
-Neovim.Neovim
-
 # --- DevOps / Kubernetes ---
 Derailed.k9s
-
-# --- Virtualization ---
-Oracle.VirtualBox
