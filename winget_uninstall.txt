@@ -18,6 +18,9 @@
 # --- Browsers ---
 Ablaze.Floorp
 
+# --- Documents ---
+Adobe.Acrobat.Reader.64-bit
+
 # --- Media / eBooks ---
 calibre.calibre
 VideoLAN.VLC
