@@ -41,19 +41,6 @@ win11-setup.ps1 --> win11-functions.ps1 --> winget, PSWindowsUpdate, registry, s
 
 ## Quick start
 
-1. Record your current execution policy so you can restore it later. Run this in PowerShell and
-   write down the value it prints, for example `Undefined` or `Restricted`.
-
-   ```powershell
-   Get-ExecutionPolicy -Scope CurrentUser
-   ```
-
-1. Allow local scripts to run for your user. Run this once in PowerShell and answer **Y**.
-
-   ```powershell
-   Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope CurrentUser
-   ```
-
 1. Clone this repository, or download and extract it.
 
    ```powershell
@@ -61,12 +48,54 @@ win11-setup.ps1 --> win11-functions.ps1 --> winget, PSWindowsUpdate, registry, s
    cd windows-setup
    ```
 
-1. Open PowerShell with **Run as administrator**, change to the repository directory, and run the
-   menu.
+1. Double-click `bootstrap.cmd` in the repository folder. It asks for administrator rights (UAC),
+   signs the scripts, trusts the signing certificate for this machine, and opens the setup menu.
+   Windows shows a security prompt once. Check that its thumbprint matches the one in the bootstrap
+   output, then click **Yes**. See [Script signing](#script-signing).
 
-   ```powershell
-   .\win11-setup.ps1
-   ```
+   Later, start the menu with `powershell -ExecutionPolicy AllSigned -NoProfile -File .\win11-setup.ps1`
+   from an administrator PowerShell. Run `bootstrap.cmd` again after you edit any script.
+
+## Script signing
+
+The scripts are signed with a self-signed certificate that exists only on this machine. No PKI is
+involved. Trust is set machine-wide, and the execution policy is never changed. Scripts run under
+`AllSigned` for one process at a time, so unsigned or edited code will not run. The scheduled
+maintenance task runs under `AllSigned` as well.
+
+`bootstrap.cmd` does the following, and you only need to run it once per machine:
+
+- Creates a non-exportable code-signing certificate in your user store (the private key cannot be exported).
+- Trusts the certificate machine-wide. Windows applies machine-wide trust to every user session and to
+  the SYSTEM task. Windows may show a security prompt for this, so check the thumbprint before you
+  click **Yes**.
+- Signs `win11-setup.ps1`, `win11-functions.ps1`, every file in `scripts\`, and your PowerShell
+  profiles, with a timestamp from `timestamp.digicert.com`. The timestamp keeps the signatures valid
+  after the certificate expires. If that server is unreachable, the files are signed without it, and
+  a warning is logged.
+- Installs a git clean filter for `*.ps1`. Commits store the unsigned scripts, so signature blocks never
+  reach the repository. The signed copies stay in your working folder.
+- Writes a log to `logs\bootstrap.log`.
+
+Notes:
+
+- Run `bootstrap.cmd` again after you edit any script. An edit invalidates the signature, and `AllSigned`
+  then refuses to run the file.
+- Option 12 checks that the maintenance script is signed and stops with an error if it is not. Run
+  `bootstrap.cmd` first.
+- `Install-OhMyPosh` (option 8) re-signs your PowerShell profiles after it edits them.
+- Each copy of the repository needs its own certificate. Signatures from another machine will not
+  verify here, so a fork needs to run `bootstrap.cmd` on its own machine.
+- The Oh My Posh line in your profile uses `oh-my-posh init pwsh --eval`. The generated init code is
+  returned as text, not written to a file, so `AllSigned` does not block it.
+- PSReadLine 2.4.5 failed to load under `AllSigned` in testing, and it printed errors when the profile
+  ran. Scripted runs use `-NoProfile`, so they avoid this. The cause is not known yet.
+
+Check a file with:
+
+```powershell
+Get-AuthenticodeSignature .\win11-functions.ps1 | Format-List Status, StatusMessage
+```
 
 ## Configuration
 
@@ -74,8 +103,8 @@ This project reads no environment variables. Behavior is controlled by the files
 
 | File or folder                   | Description                                     | Default                         |
 | :------------------------------- | :---------------------------------------------- | :------------------------------ |
-| `winget_install.txt`             | winget package IDs to install, `#` for comments | Browsers, CLI, editors, DevOps  |
-| `winget_uninstall.txt`           | winget package IDs to uninstall                 | Same categories as install      |
+| `winget_install.txt`             | winget IDs. `[admin]` or `[user]` sets scope    | Browsers, CLI, editors, DevOps  |
+| `winget_uninstall.txt`           | winget IDs to uninstall. Same `[admin]`/`[user]` | Same categories as install     |
 | `debloat_list.txt`               | Appx package names to remove, wildcards allowed | Xbox, Widgets, consumer apps    |
 | `configs/Terminal/settings.json` | Windows Terminal settings                       | Fira Code Nerd Font, Catppuccin |
 | `configs/OhMyPosh/`              | Oh My Posh prompt theme                         | Catppuccin Macchiato            |
@@ -108,6 +137,18 @@ and 6 to 10 in order. It skips steps 5, 11, and 12, which you run on their own.
 Steps 4, 5, and 11 write logs to the `logs/` folder in the repository. Step 3 writes its update log
 to `C:\<ComputerName>_<date>_MSUpdates.log`.
 
+### Admin and user packages
+
+Steps 4 and 5 read the `[admin]` and `[user]` headers in `winget_install.txt` and
+`winget_uninstall.txt`. Packages under `[admin]`, the default, run in the elevated session. Packages
+under `[user]`, such as `astral-sh.uv`, run without elevation for the signed-in user.
+
+Windows cannot drop elevation inside a running process, so for `[user]` packages the script
+registers a temporary scheduled task for the signed-in user with a limited token, waits for it to
+finish, and removes it. Those packages are installed for the signed-in user, which can differ from
+the Administrator account you used to elevate. If nobody is signed in at the console, the
+`[user]` packages are skipped and logged as `SKIP`.
+
 ### Debloat and optimize
 
 Step 11 asks for confirmation, then removes the apps in `debloat_list.txt` for every user and
@@ -135,10 +176,17 @@ Logs go to `C:\windows-setup\logs`. Remove the tasks in Task Scheduler if you no
 
 ```text
 .
+├── bootstrap.cmd            # Double-click once: signs, trusts, and opens the menu
 ├── win11-setup.ps1          # Entry point and menu
 ├── win11-functions.ps1      # One function per setup step, plus helpers
+├── .gitattributes           # Routes *.ps1 through the signature-stripping clean filter
 ├── scripts/
-│   └── win11-maintenance.ps1  # Standalone tweaks run by Task Scheduler
+│   ├── bootstrap.ps1          # Work behind bootstrap.cmd (clean filter, signing, trust, menu)
+│   ├── sign-scripts.ps1       # Local code signing for AllSigned (no PKI)
+│   ├── strip-signature.sh     # Git clean filter: removes the signature block before commit
+│   ├── win11-maintenance.ps1  # Standalone tweaks run by Task Scheduler
+│   ├── winget-package.ps1     # Shared winget list parsing and install/uninstall routine
+│   └── winget-user.ps1        # Runs [user] winget packages without elevation
 ├── winget_install.txt       # Packages to install
 ├── winget_uninstall.txt     # Packages to uninstall
 ├── debloat_list.txt         # Built-in apps to remove
@@ -155,20 +203,17 @@ Logs go to `C:\windows-setup\logs`. Remove the tasks in Task Scheduler if you no
 
 - Review every script before running it. The menu needs administrator rights and changes HKLM,
   services, scheduled tasks, and installed apps.
-- The execution policy change applies only to your user and only allows unsigned local scripts.
+- No execution policy is changed. Scripts run under `AllSigned` for one command, and only signed
+  scripts run. Nothing is left set on the machine or your user account.
 - Step 11 lowers telemetry and disables tracking services. It leaves every security service alone.
-- Step 12 registers tasks that run as SYSTEM. Keep `C:\windows-setup` writable only by
-  administrators, because anyone who can edit the copied script can run code as SYSTEM.
+- Step 12 registers tasks that run as SYSTEM. It locks `C:\windows-setup` so only SYSTEM and
+  Administrators can write to it. Standard users can read the folder but cannot change the copied
+  script.
+- The signing certificate's private key is non-exportable and stays in your user store. Anyone who
+  can use that key can sign code that the SYSTEM task will run, so protect your user account.
+  To revoke the certificate, delete it from `Cert:\CurrentUser\My` and from the `LocalMachine`
+  `Root` and `TrustedPublisher` stores (run as administrator).
 - No credentials are stored. Set your Git name and email by hand after step 10.
-- Set your execution policy back to the way it was before you ran the script. Do this after you
-  finish the menu, not before. Use the value you recorded in step 1 of the quick start, then confirm
-  the `CurrentUser` row matches it. As of this writing, the default execution policy on a new
-  install of Windows 11 is `Undefined`, so that is the value most people will record.
-
-  ```powershell
-  Set-ExecutionPolicy -ExecutionPolicy <value-you-recorded> -Scope CurrentUser
-  Get-ExecutionPolicy -List
-  ```
 
 ## Testing
 
@@ -188,7 +233,9 @@ Test full runs in a throwaway Windows 11 VM before using them on a real machine.
 
 | Problem                                           | Fix                                                         |
 | :------------------------------------------------ | :---------------------------------------------------------- |
-| `running scripts is disabled on this system`      | Run the `Set-ExecutionPolicy` command from the quick start. |
+| `running scripts is disabled on this system`      | Start the menu with `-ExecutionPolicy AllSigned` as shown in the quick start. |
+| A script is `not digitally signed`                | Run `bootstrap.cmd` again after any edit.                    |
+| Step 12 says a script is not validly signed       | Run `bootstrap.cmd`, then step 12 again.                     |
 | The script says it needs administrator privileges | Reopen PowerShell with **Run as administrator**.            |
 | Windows Terminal says it cannot find the font     | Run step 7, then step 8 again.                              |
 | The rename does not show up                       | Restart Windows.                                            |

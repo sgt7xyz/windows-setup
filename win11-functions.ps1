@@ -7,6 +7,9 @@
 # Author:   SGT7 LLC
 # ---------------------------------------------------------------
 
+# Shared winget helpers (list parsing and per-package install/uninstall)
+. (Join-Path $PSScriptRoot 'scripts\winget-package.ps1')
+
 # ============================================================================================
 # INSTALLATION FUNCTIONS (Menu options 1-10)
 # ============================================================================================
@@ -87,43 +90,92 @@ function Install-WingetPackages {
     New-Item -Path $LogDir -ItemType Directory -Force | Out-Null
     $LogFile = Join-Path $LogDir 'winget_install.log'
 
-    $InstallPackages = Get-Content -Path $PackagesInstallFilePath
+    $Packages = Get-WingetPackageList -Path $PackagesInstallFilePath
 
-    foreach ($Package in $InstallPackages) {
-        $Package = $Package.Trim()
-        if ([string]::IsNullOrWhiteSpace($Package) -or $Package.StartsWith('#')) {
-            continue
-        }
-
-        Write-Host "Checking $Package..."
-        $installedCheck = & winget list "$Package" --no-upgrade 2>&1 | Where-Object { $_ -match [regex]::Escape($Package) }
-        if ($installedCheck) {
-            Write-Host "Skipping $Package (already installed)"
-            Add-Content -Path $LogFile -Value "$(Get-Date -Format o) SKIP: $Package - already installed"
-            continue
-        }
-
-        Write-Host "Installing $Package..."
-        try {
-            # Pipe "Y" to accept license agreements
-            $output = "Y" | & winget install $Package -e --no-upgrade --accept-source-agreements 2>&1
-            # Check output for success instead of exit code (exit code is unreliable with piped input)
-            if ($output -match "Successfully installed") {
-                Write-Host "Successfully installed $Package"
-                Add-Content -Path $LogFile -Value "$(Get-Date -Format o) INSTALLED: $Package"
-            } elseif ($output -match "already installed") {
-                Write-Host "Package $Package already installed"
-                Add-Content -Path $LogFile -Value "$(Get-Date -Format o) SKIP: $Package - already installed"
-            } else {
-                Write-Host "Failed to install $Package"
-                Add-Content -Path $LogFile -Value "$(Get-Date -Format o) FAILED: $Package - $output"
-            }
-        } catch {
-            Write-Host ("Exception installing {0}: {1}" -f $Package, $_)
-            Add-Content -Path $LogFile -Value ('{0} EXCEPTION: {1} - {2}' -f (Get-Date -Format o), $Package, $_)
-        }
+    # [admin] packages run in this elevated session
+    foreach ($Package in $Packages.Admin) {
+        Invoke-WingetPackage -Action install -Package $Package -LogFile $LogFile
     }
+
+    # [user] packages run in a standard user token
+    Invoke-WingetAsStandardUser -Action install -Packages $Packages.User -ScriptDir $ScriptDir -LogFile $LogFile
+
     Write-Host "Packages processing completed. See $LogFile for details."
+}
+
+# Runs [user] packages in a non-elevated token. Windows cannot drop elevation in-process, so this
+# registers a one-shot scheduled task for the interactive user with RunLevel Limited, waits for it,
+# then removes it. Output comes back through the shared log file.
+function Invoke-WingetAsStandardUser {
+    param(
+        [Parameter(Mandatory)][ValidateSet('install', 'uninstall')][string]$Action,
+        [string[]]$Packages,
+        [Parameter(Mandatory)][string]$ScriptDir,
+        [Parameter(Mandatory)][string]$LogFile
+    )
+
+    if (-not $Packages -or $Packages.Count -eq 0) {
+        return
+    }
+
+    # Win32_ComputerSystem.UserName is empty when no one is logged on interactively (for example under SYSTEM)
+    $interactiveUser = (Get-CimInstance -ClassName Win32_ComputerSystem).UserName
+    if (-not $interactiveUser) {
+        Write-Warning "No interactive user is logged on, so these [user] packages were skipped: $($Packages -join ', ')"
+        foreach ($Package in $Packages) {
+            Add-Content -Path $LogFile -Value "$(Get-Date -Format o) SKIP: $Package - no interactive user session"
+        }
+        return
+    }
+
+    Write-Host "Running [user] packages as $interactiveUser (not elevated)..."
+
+    $WorkDir = Join-Path $ScriptDir 'logs'
+    $ListFile = Join-Path $WorkDir "winget_user_$Action.txt"
+    $DoneFile = Join-Path $WorkDir "winget_user_$Action.done"
+    $UserScript = Join-Path $ScriptDir 'scripts\winget-user.ps1'
+    $TaskName = "WindowsSetup-WingetUser-$Action"
+
+    Set-Content -Path $ListFile -Value $Packages -Encoding utf8
+    Remove-Item -Path $DoneFile -ErrorAction SilentlyContinue
+    $LogStartLine = if (Test-Path $LogFile) { @(Get-Content -Path $LogFile).Count } else { 0 }
+
+    $TaskArgs = '-NoProfile -ExecutionPolicy AllSigned -WindowStyle Hidden -File "{0}" -Action {1} -ListFile "{2}" -LogFile "{3}" -DoneFile "{4}"' -f $UserScript, $Action, $ListFile, $LogFile, $DoneFile
+    $TaskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $TaskArgs
+    $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $interactiveUser -LogonType Interactive -RunLevel Limited
+    $TaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+
+    try {
+        Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Principal $TaskPrincipal -Settings $TaskSettings -Force | Out-Null
+        Start-ScheduledTask -TaskName $TaskName
+
+        $StartedAt = Get-Date
+        $Deadline = $StartedAt.AddHours(2)
+        while (-not (Test-Path $DoneFile)) {
+            if ((Get-Date) -gt $Deadline) {
+                Write-Warning "Timed out waiting for the [user] package $Action task."
+                break
+            }
+            # If the task has stopped without writing the done marker, it failed to start or crashed
+            if (((Get-Date) - $StartedAt).TotalSeconds -gt 30 -and (Get-ScheduledTask -TaskName $TaskName).State -ne 'Running') {
+                if (-not (Test-Path $DoneFile)) {
+                    Write-Warning "The [user] package $Action task stopped before reporting completion. Check $LogFile."
+                }
+                break
+            }
+            Start-Sleep -Seconds 3
+        }
+    } catch {
+        Write-Host ("Could not run [user] packages as {0}: {1}" -f $interactiveUser, $_)
+    } finally {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item -Path $ListFile, $DoneFile -ErrorAction SilentlyContinue
+    }
+
+    # Show what the standard-user run logged
+    if (Test-Path $LogFile) {
+        Get-Content -Path $LogFile | Select-Object -Skip $LogStartLine | ForEach-Object { Write-Host "  [user] $_" }
+    }
 }
 
 # 5. Uninstall winget packages
@@ -149,34 +201,16 @@ function Uninstall-WingetPackages {
     New-Item -Path $LogDir -ItemType Directory -Force | Out-Null
     $LogFile = Join-Path $LogDir 'winget_uninstall.log'
 
-    $UninstallPackages = Get-Content -Path $PackagesUninstallFilePath
+    $Packages = Get-WingetPackageList -Path $PackagesUninstallFilePath
 
-    foreach ($Package in $UninstallPackages) {
-        $Package = $Package.Trim()
-        if ([string]::IsNullOrWhiteSpace($Package) -or $Package.StartsWith('#')) {
-            continue
-        }
-
-        Write-Host "Uninstalling $Package..."
-        try {
-            # Pipe "Y" to accept license agreements
-            $output = "Y" | & winget uninstall $Package -e --accept-source-agreements 2>&1
-            # Check output for success instead of exit code (exit code is unreliable with piped input)
-            if ($output -match "Successfully uninstalled") {
-                Write-Host "Successfully uninstalled $Package"
-                Add-Content -Path $LogFile -Value "$(Get-Date -Format o) UNINSTALLED: $Package"
-            } elseif ($output -match "not installed|No matching package could be found") {
-                Write-Host "Package $Package not installed"
-                Add-Content -Path $LogFile -Value "$(Get-Date -Format o) SKIP: $Package - not installed"
-            } else {
-                Write-Host "Failed to uninstall $Package"
-                Add-Content -Path $LogFile -Value "$(Get-Date -Format o) FAILED: $Package - $output"
-            }
-        } catch {
-            Write-Host ("Exception uninstalling {0}: {1}" -f $Package, $_)
-            Add-Content -Path $LogFile -Value ('{0} EXCEPTION: {1} - {2}' -f (Get-Date -Format o), $Package, $_)
-        }
+    # [admin] packages run in this elevated session
+    foreach ($Package in $Packages.Admin) {
+        Invoke-WingetPackage -Action uninstall -Package $Package -LogFile $LogFile
     }
+
+    # [user] packages run in a standard user token
+    Invoke-WingetAsStandardUser -Action uninstall -Packages $Packages.User -ScriptDir $ScriptDir -LogFile $LogFile
+
     Write-Host "Packages processing completed. See $LogFile for details."
 }
 
@@ -278,9 +312,10 @@ function Install-OhMyPosh {
 
     if (-not (Test-Path $UserThemePath)) {
         Write-Host "Warning: Could not find $OmpTheme theme. Oh My Posh will use default theme."
-        $OmpInitLine = "oh-my-posh init pwsh | Invoke-Expression"
+        # --eval returns the init code as text, so AllSigned does not block a generated .ps1 file
+        $OmpInitLine = "oh-my-posh init pwsh --eval | Invoke-Expression"
     } else {
-        $OmpInitLine = "oh-my-posh init pwsh --config `"$UserThemePath`" | Invoke-Expression"
+        $OmpInitLine = "oh-my-posh init pwsh --config `"$UserThemePath`" --eval | Invoke-Expression"
     }
 
     # Build the full initialization block including mise
@@ -332,6 +367,9 @@ $OmpInitLine
             Write-Host "Created $ProfilePath with mise and Oh My Posh configuration."
         }
     }
+
+    # Editing the profiles breaks their signatures, so re-sign them when signing is set up
+    & (Join-Path $ScriptDir 'scripts\sign-scripts.ps1') -Path $ProfilePaths -SkipIfNoCertificate
 
     # Configure Windows Terminal settings
     Write-Host "Configuring Windows Terminal settings..."
@@ -1096,6 +1134,30 @@ function Invoke-DebloatAndOptimize {
 }
 
 # 12. Schedule Automated Maintenance Tasks (orchestrator)
+# Locks a folder that SYSTEM runs code from: only SYSTEM and Administrators can write.
+# Inheritance is removed so Authenticated Users' inherited Modify right is not kept.
+# Well-known SIDs are used so the result does not depend on the Windows display language.
+function Set-SetupFolderPermissions {
+    param(
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    $System = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')      # NT AUTHORITY\SYSTEM
+    $Admins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')  # BUILTIN\Administrators
+    $Users = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')   # BUILTIN\Users
+    $Inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    $None = [System.Security.AccessControl.PropagationFlags]::None
+
+    # Owner is left alone: an elevated admin creates this folder, so it is already owned by Administrators.
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)  # break inheritance and drop inherited entries
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($System, [System.Security.AccessControl.FileSystemRights]::FullControl, $Inherit, $None, [System.Security.AccessControl.AccessControlType]::Allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Admins, [System.Security.AccessControl.FileSystemRights]::FullControl, $Inherit, $None, [System.Security.AccessControl.AccessControlType]::Allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($Users, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $Inherit, $None, [System.Security.AccessControl.AccessControlType]::Allow)))
+
+    Set-Acl -Path $Path -AclObject $acl
+}
+
 function Register-MaintenanceTask {
     Write-Host "Setting up automated Windows maintenance tasks..." -ForegroundColor Cyan
     Write-Host
@@ -1121,6 +1183,41 @@ function Register-MaintenanceTask {
             Write-Error "Failed to create installation directory: $_"
             return
         }
+    }
+
+    # The task runs under AllSigned as SYSTEM, so the script must be signed and its signer
+    # trusted machine-wide (SYSTEM reads LocalMachine stores, not the user's)
+    $Signature = Get-AuthenticodeSignature -FilePath $SourceMaintenanceScript
+    if ($Signature.Status -ne 'Valid') {
+        Write-Error "win11-maintenance.ps1 is not validly signed (status: $($Signature.Status)). Run bootstrap.cmd first, then retry."
+        return
+    }
+    try {
+        foreach ($StoreName in 'Root', 'TrustedPublisher') {
+            $Store = New-Object System.Security.Cryptography.X509Certificates.X509Store($StoreName, 'LocalMachine')
+            $Store.Open('ReadWrite')
+            try {
+                $Public = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (, $Signature.SignerCertificate.RawData)
+                if (-not ($Store.Certificates | Where-Object { $_.Thumbprint -eq $Public.Thumbprint })) {
+                    $Store.Add($Public)
+                }
+            } finally {
+                $Store.Close()
+            }
+        }
+        Write-Host "[OK] Signer trusted machine-wide for the SYSTEM task" -ForegroundColor Gray
+    } catch {
+        Write-Error "Failed to trust the script signer machine-wide: $_"
+        return
+    }
+
+    # Lock the folder before copying so standard users cannot replace the SYSTEM-run script
+    try {
+        Set-SetupFolderPermissions -Path $InstallDir
+        Write-Host "[OK] Locked permissions on: $InstallDir (SYSTEM and Administrators only can write)" -ForegroundColor Gray
+    } catch {
+        Write-Error "Failed to lock permissions on $InstallDir. Not registering the task: $_"
+        return
     }
 
     # Copy maintenance script
@@ -1157,7 +1254,7 @@ function Register-MaintenanceTask {
         # Create task action
         $WeeklyAction = New-ScheduledTaskAction `
             -Execute "powershell.exe" `
-            -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$DestMaintenanceScript`" -Mode Weekly -LogDir `"$LogsDir`"" `
+            -Argument "-NoProfile -ExecutionPolicy AllSigned -File `"$DestMaintenanceScript`" -Mode Weekly -LogDir `"$LogsDir`"" `
             -ErrorAction Stop
 
         # Create task settings (run with highest privilege, don't stop if user logs off)
@@ -1192,7 +1289,7 @@ function Register-MaintenanceTask {
         # Create task action
         $MonthlyAction = New-ScheduledTaskAction `
             -Execute "powershell.exe" `
-            -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$DestMaintenanceScript`" -Mode Monthly -LogDir `"$LogsDir`"" `
+            -Argument "-NoProfile -ExecutionPolicy AllSigned -File `"$DestMaintenanceScript`" -Mode Monthly -LogDir `"$LogsDir`"" `
             -ErrorAction Stop
 
         # Create task settings

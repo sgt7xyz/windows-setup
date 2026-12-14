@@ -4,6 +4,14 @@
 # Lines starting with # are ignored. Comment out (or delete) any line you
 # don't want installed. Each package is checked against what's already
 # installed before running, and skipped if already present.
+#
+# Scope headers choose how a package is installed:
+#   [admin]  Installed in the elevated (Administrator) session. Use this for
+#            system-wide installers (MSI, Inno, drivers, services).
+#   [user]   Installed without elevation, for the signed-in user. Use this for
+#            per-user installers and portable tools.
+
+[admin]
 
 # --- Browsers ---
 Ablaze.Floorp
@@ -12,25 +20,34 @@ Ablaze.Floorp
 calibre.calibre
 VideoLAN.VLC
 
+# --- Version control ---
+Git.Git
+
+# --- Editors / IDEs ---
+Neovim.Neovim
+
+# --- Virtualization ---
+Oracle.VirtualBox
+
+[user]
+
+# --- Chat ---
+Discord.Discord
+OpenWhisperSystems.Signal
+
 # --- CLI utilities ---
+astral-sh.uv
 charmbracelet.glow
 cURL.cURL
 GNU.Wget2
 jqlang.jq
 MikeFarah.yq
 
-# --- Version control ---
-Git.Git
-
 # --- Tool version management ---
 jdx.mise
 
 # --- Editors / IDEs ---
 Microsoft.VisualStudioCode
-Neovim.Neovim
 
 # --- DevOps / Kubernetes ---
 Derailed.k9s
-
-# --- Virtualization ---
-Oracle.VirtualBox

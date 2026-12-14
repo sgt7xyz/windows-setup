@@ -1,0 +1,4 @@
+# Scripts are committed unsigned. bootstrap.cmd installs the clean filter that strips the signature block.
+*.ps1 filter=signature
+# The clean filter is a shell script, so it must keep LF endings on every machine.
+*.sh text eol=lf
